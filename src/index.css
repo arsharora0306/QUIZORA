@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+@theme {
+  --color-midnight-navy: #04070d;
+  --color-deep-blue: #08111e;
+  --color-slate-blue: #16263d;
+  --color-steel-blue: #8ea4c4;
+  --color-coral: #0ea5e9;
+  --color-warm-white: #f1f5f9;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: var(--color-midnight-navy);
+    color: var(--color-warm-white);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-midnight-navy);
+    color: var(--color-warm-white);
+    font-family: 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.font-display {
+  font-family: 'Syne', system-ui, sans-serif;
+}
+
+.font-poster {
+  font-family: 'Anton', 'Syne', system-ui, sans-serif;
+}
+
+.font-street-mono {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+.quizora-tactile-btn {
+  transition:
+    transform 120ms ease,
+    border-color 150ms ease,
+    background-color 150ms ease,
+    opacity 150ms ease;
+}
+
+.quizora-tactile-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.99);
+}
+
+@keyframes quizora-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.quizora-reveal {
+  animation: quizora-fade-up 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .quizora-tactile-btn,
+  .quizora-reveal {
+    transform: none !important;
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #10182f !important;
+  }
+
+  header,
+  .no-print {
+    display: none !important;
+  }
+
+  main {
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+
+  section,
+  article,
+  li,
+  div {
+    background-color: transparent !important;
+    color: #10182f !important;
+    border-color: #cbd5e1 !important;
+    box-shadow: none !important;
+  }
+}
