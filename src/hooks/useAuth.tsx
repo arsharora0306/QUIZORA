@@ -2,13 +2,10 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from 'react'
-import type { Session, User } from '@supabase/supabase-js'
-import { isSupabaseConfigured, supabase } from '../lib/supabase'
 import {
   clearLocalTeacherSession,
   getStoredLocalTeacherSession,
@@ -17,7 +14,13 @@ import {
   verifyTeacherPatternCredentials,
   type LocalTeacherSession,
 } from '../lib/teacherAccess'
-import type { AuthSessionState, TeacherProfile, UserRole } from '../types/auth'
+import type {
+  AuthSessionState,
+  LocalSession,
+  LocalUser,
+  TeacherProfile,
+  UserRole,
+} from '../types/auth'
 import type { ProfileRow } from '../types/database'
 
 interface SignUpParams {
@@ -44,286 +47,128 @@ interface AuthContextValue extends AuthSessionState {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined)
 
-function mapTeacherProfile(
-  profile: ProfileRow | null,
-  email: string | undefined,
-): TeacherProfile | null {
-  if (!profile || profile.role !== 'teacher') {
-    return null
-  }
-  return {
-    id: profile.id,
-    email: email ?? '',
-    fullName: profile.full_name,
-    createdAt: profile.created_at,
-  }
-}
-
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null)
-  const [session, setSession] = useState<Session | null>(null)
-  const [profile, setProfile] = useState<ProfileRow | null>(null)
   const [localTeacher, setLocalTeacher] = useState<LocalTeacherSession | null>(
     () => getStoredLocalTeacherSession(),
   )
-  const [isLoading, setIsLoading] = useState<boolean>(isSupabaseConfigured)
   const [error, setError] = useState<string | null>(null)
 
-  const fetchProfile = useCallback(async (userId: string): Promise<ProfileRow | null> => {
-    if (!supabase) return null
-
-    const { data, error: profileError } = await supabase
-      .from('profiles')
-      .select('id, role, full_name, created_at')
-      .eq('id', userId)
-      .maybeSingle()
-
-    if (profileError) {
-      setError(profileError.message)
-      return null
-    }
-
-    const row = (data as ProfileRow | null) ?? null
-    setProfile(row)
-    return row
-  }, [])
-
-  useEffect(() => {
-    if (!supabase) {
-      setIsLoading(false)
-      return
-    }
-
-    let isMounted = true
-
-    const initSession = async () => {
-      try {
-        const { data, error: sessionError } = await supabase!.auth.getSession()
-        if (!isMounted) return
-
-        if (sessionError) {
-          setError(sessionError.message)
-          setIsLoading(false)
-          return
-        }
-
-        const currentSession = data.session
-        setSession(currentSession)
-        setUser(currentSession?.user ?? null)
-
-        if (currentSession?.user) {
-          await fetchProfile(currentSession.user.id)
-        } else {
-          setProfile(null)
-        }
-      } catch (err) {
-        if (isMounted) {
-          setError(err instanceof Error ? err.message : 'Failed to load auth session.')
-        }
-      } finally {
-        if (isMounted) {
-          setIsLoading(false)
-        }
-      }
-    }
-
-    void initSession()
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (!isMounted) return
-
-      setSession(nextSession)
-      setUser(nextSession?.user ?? null)
-      setError(null)
-
-      if (nextSession?.user) {
-        void fetchProfile(nextSession.user.id)
-      } else {
-        setProfile(null)
-      }
-      setIsLoading(false)
-    })
-
-    return () => {
-      isMounted = false
-      subscription.unsubscribe()
-    }
-  }, [fetchProfile])
-
   const signIn = useCallback(
-    async (emailOrTeacherId: string, password: string): Promise<AuthActionResult> => {
+    async (
+      emailOrTeacherId: string,
+      password: string,
+    ): Promise<AuthActionResult> => {
       setError(null)
-      const trimmedId = emailOrTeacherId.trim()
+      const trimmedInput = emailOrTeacherId.trim()
+      const patternNumber = parseTeacherPatternNumber(trimmedInput)
 
-      // Support the 50 patterned teacher IDs (teacher11..teacher550)
-      if (parseTeacherPatternNumber(trimmedId) !== null) {
-        const matched = verifyTeacherPatternCredentials(trimmedId, password)
-        if (!matched) {
-          const msg = 'Invalid Teacher ID or password.'
-          setError(msg)
-          return { error: msg }
-        }
-        saveLocalTeacherSession(matched)
-        setLocalTeacher(matched)
-        return { error: null }
+      if (patternNumber === null) {
+        const msg =
+          'Teacher ID not recognized. Use your administrator-assigned Teacher ID and password.'
+        setError(msg)
+        return { error: msg }
       }
 
-      if (!supabase) {
-        return {
-          error:
-            'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.local.',
-        }
+      const verified = verifyTeacherPatternCredentials(trimmedInput, password)
+      if (!verified) {
+        const msg = 'Invalid Teacher ID or password.'
+        setError(msg)
+        return { error: msg }
       }
 
-      const { error: signInError } = await supabase.auth.signInWithPassword({
-        email: trimmedId,
-        password,
-      })
-
-      if (signInError) {
-        setError(signInError.message)
-        return { error: signInError.message }
-      }
-
+      saveLocalTeacherSession(verified)
+      setLocalTeacher(verified)
       return { error: null }
     },
     [],
   )
 
-  const signUp = useCallback(
-    async ({
-      email,
-      password,
-      fullName,
-      role,
-    }: SignUpParams): Promise<AuthActionResult> => {
-      if (!supabase) {
-        return {
-          error:
-            'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.local.',
-        }
-      }
-
-      setError(null)
-      const { data, error: signUpError } = await supabase.auth.signUp({
-        email: email.trim(),
-        password,
-        options: {
-          data: {
-            full_name: fullName.trim(),
-            role,
-          },
-        },
-      })
-
-      if (signUpError) {
-        setError(signUpError.message)
-        return { error: signUpError.message }
-      }
-
-      const needsEmailConfirmation = Boolean(data.user && !data.session)
-      return { error: null, needsEmailConfirmation }
-    },
-    [],
-  )
+  const signUp = useCallback(async (_params: SignUpParams): Promise<AuthActionResult> => {
+    const msg =
+      'Teacher registration is managed by the administrator. Sign in with your Teacher ID.'
+    setError(msg)
+    return { error: msg }
+  }, [])
 
   const signOut = useCallback(async (): Promise<AuthActionResult> => {
     setError(null)
     clearLocalTeacherSession()
     setLocalTeacher(null)
-
-    if (supabase) {
-      const { error: signOutError } = await supabase.auth.signOut()
-      if (signOutError) {
-        setError(signOutError.message)
-        return { error: signOutError.message }
-      }
-    }
-
-    setProfile(null)
-    setSession(null)
-    setUser(null)
     return { error: null }
   }, [])
 
   const updateProfile = useCallback(
     async (updates: { fullName: string }): Promise<AuthActionResult> => {
+      setError(null)
       const trimmedName = updates.fullName.trim()
-      if (!trimmedName) {
-        return { error: 'Full name cannot be empty.' }
+      if (trimmedName.length < 2) {
+        const msg = 'Full name must be at least 2 characters.'
+        setError(msg)
+        return { error: msg }
       }
 
-      if (localTeacher && !user) {
-        const updated: LocalTeacherSession = {
-          ...localTeacher,
-          profile: {
-            ...localTeacher.profile,
-            full_name: trimmedName,
-          },
-        }
-        saveLocalTeacherSession(updated)
-        setLocalTeacher(updated)
-        return { error: null }
+      if (!localTeacher) {
+        const msg = 'You must be signed in to update your profile.'
+        setError(msg)
+        return { error: msg }
       }
 
-      if (!supabase || !user) {
-        return { error: 'You must be signed in to update your profile.' }
+      const updated: LocalTeacherSession = {
+        ...localTeacher,
+        profile: {
+          ...localTeacher.profile,
+          full_name: trimmedName,
+        },
       }
-
-      const { data, error: updateError } = await supabase
-        .from('profiles')
-        .update({ full_name: trimmedName })
-        .eq('id', user.id)
-        .select('id, role, full_name, created_at')
-        .single()
-
-      if (updateError) {
-        setError(updateError.message)
-        return { error: updateError.message }
-      }
-
-      setProfile(data as ProfileRow)
+      saveLocalTeacherSession(updated)
+      setLocalTeacher(updated)
       return { error: null }
     },
-    [localTeacher, user],
+    [localTeacher],
   )
 
   const refreshProfile = useCallback(async () => {
-    if (user) {
-      await fetchProfile(user.id)
+    setLocalTeacher(getStoredLocalTeacherSession())
+  }, [])
+
+  const effectiveProfile = useMemo<ProfileRow | null>(() => {
+    if (!localTeacher) return null
+    return localTeacher.profile
+  }, [localTeacher])
+
+  const effectiveUser = useMemo<LocalUser | null>(() => {
+    if (!localTeacher) return null
+    return {
+      id: localTeacher.profile.id,
+      email: localTeacher.teacherId,
     }
-  }, [fetchProfile, user])
+  }, [localTeacher])
 
-  const effectiveProfile = profile ?? localTeacher?.profile ?? null
+  const effectiveSession = useMemo<LocalSession | null>(() => {
+    if (!effectiveUser) return null
+    return { user: effectiveUser }
+  }, [effectiveUser])
 
-  const role: UserRole | null = useMemo(() => {
-    if (effectiveProfile?.role) return effectiveProfile.role
-    const metaRole = user?.user_metadata?.role
-    if (metaRole === 'teacher' || metaRole === 'student') {
-      return metaRole
+  const effectiveTeacherProfile = useMemo<TeacherProfile | null>(() => {
+    if (!localTeacher) return null
+    return {
+      id: localTeacher.profile.id,
+      email: localTeacher.teacherId,
+      fullName: localTeacher.profile.full_name,
+      createdAt: localTeacher.profile.created_at,
     }
-    return null
-  }, [effectiveProfile, user])
+  }, [localTeacher])
 
-  const teacherProfile = useMemo(
-    () => mapTeacherProfile(effectiveProfile, user?.email ?? localTeacher?.teacherId),
-    [effectiveProfile, localTeacher?.teacherId, user?.email],
-  )
-
-  const isAuthenticated = Boolean((user && session) || localTeacher)
-
-  const value: AuthContextValue = useMemo(
+  const value = useMemo<AuthContextValue>(
     () => ({
-      user,
-      session,
-      role,
-      teacherProfile,
+      user: effectiveUser,
+      session: effectiveSession,
+      role: localTeacher ? 'teacher' : null,
       profile: effectiveProfile,
-      isLoading,
-      isAuthenticated,
-      isConfigured: isSupabaseConfigured,
+      teacherProfile: effectiveTeacherProfile,
+      isLoading: false,
+      isAuthenticated: Boolean(localTeacher),
+      isConfigured: true,
       error,
       signIn,
       signUp,
@@ -332,19 +177,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       refreshProfile,
     }),
     [
-      user,
-      session,
-      role,
-      teacherProfile,
       effectiveProfile,
-      isLoading,
-      isAuthenticated,
+      effectiveSession,
+      effectiveTeacherProfile,
+      effectiveUser,
       error,
-      signIn,
-      signUp,
-      signOut,
-      updateProfile,
+      localTeacher,
       refreshProfile,
+      signIn,
+      signOut,
+      signUp,
+      updateProfile,
     ],
   )
 
@@ -352,9 +195,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 }
 
 export function useAuth(): AuthContextValue {
-  const context = useContext(AuthContext)
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider.')
+  const ctx = useContext(AuthContext)
+  if (!ctx) {
+    throw new Error('useAuth must be used inside an AuthProvider.')
   }
-  return context
+  return ctx
 }

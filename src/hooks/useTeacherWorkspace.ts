@@ -1,7 +1,10 @@
 import { useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { evaluatePoolEligibility, parseExamPoolConfig } from '../lib/examPool'
-import { supabase } from '../lib/supabase'
+import {
+  readTeacherWorkspace,
+  writeTeacherWorkspace,
+} from '../lib/quizoraLocalStore'
 import type {
   AnswerReleaseMode,
   ExamRow,
@@ -51,42 +54,6 @@ export function generateJoinCode(length = 8): string {
   return code
 }
 
-interface LocalWorkspaceStore {
-  exams: ExamRow[]
-  questions: QuestionRow[]
-}
-
-function getLocalWorkspaceKey(teacherId: string): string {
-  return `quizora_local_workspace_${teacherId}`
-}
-
-function readLocalWorkspace(teacherId: string): LocalWorkspaceStore {
-  if (typeof window === 'undefined') return { exams: [], questions: [] }
-  try {
-    const raw = window.localStorage.getItem(getLocalWorkspaceKey(teacherId))
-    if (!raw) return { exams: [], questions: [] }
-    const parsed = JSON.parse(raw) as Partial<LocalWorkspaceStore>
-    return {
-      exams: Array.isArray(parsed.exams) ? parsed.exams : [],
-      questions: Array.isArray(parsed.questions) ? parsed.questions : [],
-    }
-  } catch {
-    return { exams: [], questions: [] }
-  }
-}
-
-function writeLocalWorkspace(teacherId: string, store: LocalWorkspaceStore): void {
-  if (typeof window === 'undefined') return
-  try {
-    window.localStorage.setItem(
-      getLocalWorkspaceKey(teacherId),
-      JSON.stringify(store),
-    )
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 function createLocalUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -98,70 +65,33 @@ export function useTeacherWorkspace() {
   const { user, profile, role, updateProfile } = useAuth()
   const queryClient = useQueryClient()
 
-  const supabaseUserId = user?.id ?? null
   const teacherId =
-    supabaseUserId ?? (role === 'teacher' ? profile?.id ?? null : null)
-  const isLocalTeacherSession = Boolean(
-    !supabaseUserId && teacherId && teacherId.startsWith('local-'),
-  )
+    user?.id ?? (role === 'teacher' ? profile?.id ?? null : null)
 
   const examsQuery = useQuery<ExamRow[], Error>({
     queryKey: ['teacher', 'exams', teacherId],
-    enabled: Boolean(teacherId && (supabase || isLocalTeacherSession)),
+    enabled: Boolean(teacherId),
     queryFn: async () => {
       if (!teacherId) return []
-      if (isLocalTeacherSession) {
-        return readLocalWorkspace(teacherId).exams
-      }
-      if (!supabase) return []
-
-      const { data, error } = await supabase
-        .from('exams')
-        .select('*')
-        .eq('teacher_id', teacherId)
-        .order('created_at', { ascending: false })
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return (data as ExamRow[]) ?? []
+      return readTeacherWorkspace(teacherId).exams
     },
   })
 
   const questionsQuery = useQuery<QuestionRow[], Error>({
     queryKey: ['teacher', 'questions', teacherId],
-    enabled: Boolean(teacherId && (supabase || isLocalTeacherSession)),
+    enabled: Boolean(teacherId),
     queryFn: async () => {
       if (!teacherId) return []
-      if (isLocalTeacherSession) {
-        return readLocalWorkspace(teacherId).questions
-      }
-      if (!supabase) return []
-
-      const { data, error } = await supabase
-        .from('questions')
-        .select('*')
-        .eq('teacher_id', teacherId)
-        .order('created_at', { ascending: false })
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return (data as QuestionRow[]) ?? []
+      return readTeacherWorkspace(teacherId).questions
     },
   })
 
-  const updateProfileNameMutation = useMutation<void, Error, string>({
-    mutationFn: async (fullName: string) => {
+  const updateProfileMutation = useMutation<void, Error, string>({
+    mutationFn: async (fullName) => {
       const result = await updateProfile({ fullName })
       if (result.error) {
         throw new Error(result.error)
       }
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['teacher'] })
     },
   })
 
@@ -171,70 +101,31 @@ export function useTeacherWorkspace() {
         throw new Error('You must be signed in as a teacher to create an exam.')
       }
 
-      if (isLocalTeacherSession) {
-        const now = new Date().toISOString()
-        const newExam: ExamRow = {
-          id: createLocalUuid(),
-          teacher_id: teacherId,
-          title: input.title,
-          description: input.description,
-          instructions: input.instructions,
-          status: 'draft',
-          join_code: generateJoinCode(),
-          duration_minutes: input.duration_minutes,
-          starts_at: input.starts_at,
-          ends_at: input.ends_at,
-          max_attempts: input.max_attempts,
-          questions_per_attempt: input.questions_per_attempt,
-          randomize_questions: input.randomize_questions,
-          randomize_options: input.randomize_options,
-          answer_release_mode: input.answer_release_mode,
-          answer_release_at: input.answer_release_at,
-          pool_config_json: {},
-          created_at: now,
-        }
-        const store = readLocalWorkspace(teacherId)
-        writeLocalWorkspace(teacherId, {
-          ...store,
-          exams: [newExam, ...store.exams],
-        })
-        return newExam
+      const now = new Date().toISOString()
+      const created: ExamRow = {
+        id: createLocalUuid(),
+        teacher_id: teacherId,
+        join_code: generateJoinCode(),
+        status: 'draft',
+        pool_config_json: {
+          selectedQuestionIds: [],
+          targetDifficultyCounts: {},
+          targetTopicCounts: {},
+        },
+        created_at: now,
+        ...input,
       }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
-      }
-
-      const { data, error } = await supabase
-        .from('exams')
-        .insert({
-          teacher_id: teacherId,
-          title: input.title,
-          description: input.description,
-          instructions: input.instructions,
-          status: 'draft',
-          join_code: generateJoinCode(),
-          duration_minutes: input.duration_minutes,
-          starts_at: input.starts_at,
-          ends_at: input.ends_at,
-          max_attempts: input.max_attempts,
-          questions_per_attempt: input.questions_per_attempt,
-          randomize_questions: input.randomize_questions,
-          randomize_options: input.randomize_options,
-          answer_release_mode: input.answer_release_mode,
-          answer_release_at: input.answer_release_at,
-        })
-        .select('*')
-        .single()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return data as ExamRow
+      const store = readTeacherWorkspace(teacherId)
+      writeTeacherWorkspace(teacherId, {
+        ...store,
+        exams: [created, ...store.exams],
+      })
+      return created
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['teacher', 'exams', teacherId] })
+      void queryClient.invalidateQueries({
+        queryKey: ['teacher', 'exams', teacherId],
+      })
     },
   })
 
@@ -248,70 +139,27 @@ export function useTeacherWorkspace() {
         throw new Error('You must be signed in as a teacher to update an exam.')
       }
 
-      if (isLocalTeacherSession) {
-        const store = readLocalWorkspace(teacherId)
-        let updatedRow: ExamRow | null = null
-        const nextExams = store.exams.map((exam) => {
-          if (exam.id !== examId) return exam
-          updatedRow = {
-            ...exam,
-            title: input.title,
-            description: input.description,
-            instructions: input.instructions,
-            duration_minutes: input.duration_minutes,
-            starts_at: input.starts_at,
-            ends_at: input.ends_at,
-            max_attempts: input.max_attempts,
-            questions_per_attempt: input.questions_per_attempt,
-            randomize_questions: input.randomize_questions,
-            randomize_options: input.randomize_options,
-            answer_release_mode: input.answer_release_mode,
-            answer_release_at: input.answer_release_at,
-          }
-          return updatedRow
-        })
-        if (!updatedRow) {
-          throw new Error('Exam not found.')
-        }
-        writeLocalWorkspace(teacherId, { ...store, exams: nextExams })
-        return updatedRow
+      const store = readTeacherWorkspace(teacherId)
+      const target = store.exams.find((item) => item.id === examId)
+      if (!target) {
+        throw new Error('Exam not found.')
       }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
+      const updated: ExamRow = {
+        ...target,
+        ...input,
       }
-
-      const { data, error } = await supabase
-        .from('exams')
-        .update({
-          title: input.title,
-          description: input.description,
-          instructions: input.instructions,
-          duration_minutes: input.duration_minutes,
-          starts_at: input.starts_at,
-          ends_at: input.ends_at,
-          max_attempts: input.max_attempts,
-          questions_per_attempt: input.questions_per_attempt,
-          randomize_questions: input.randomize_questions,
-          randomize_options: input.randomize_options,
-          answer_release_mode: input.answer_release_mode,
-          answer_release_at: input.answer_release_at,
-        })
-        .eq('id', examId)
-        .eq('teacher_id', teacherId)
-        .select('*')
-        .single()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return data as ExamRow
+      const nextExams: ExamRow[] = store.exams.map((item) =>
+        item.id === examId ? updated : item,
+      )
+      writeTeacherWorkspace(teacherId, { ...store, exams: nextExams })
+      return updated
     },
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ['teacher', 'exams', teacherId] })
+    onSuccess: (updated) => {
       void queryClient.invalidateQueries({
-        queryKey: ['teacher', 'exam', teacherId, variables.examId],
+        queryKey: ['teacher', 'exams', teacherId],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['teacher', 'exam', teacherId, updated.id],
       })
     },
   })
@@ -322,58 +170,27 @@ export function useTeacherWorkspace() {
         throw new Error('You must be signed in as a teacher to duplicate an exam.')
       }
 
-      if (isLocalTeacherSession) {
-        const copy: ExamRow = {
-          ...source,
-          id: createLocalUuid(),
-          teacher_id: teacherId,
-          title: `${source.title} (Copy)`,
-          status: 'draft',
-          join_code: generateJoinCode(),
-          created_at: new Date().toISOString(),
-        }
-        const store = readLocalWorkspace(teacherId)
-        writeLocalWorkspace(teacherId, {
-          ...store,
-          exams: [copy, ...store.exams],
-        })
-        return copy
+      const now = new Date().toISOString()
+      const duplicated: ExamRow = {
+        ...source,
+        id: createLocalUuid(),
+        teacher_id: teacherId,
+        title: `${source.title} (Copy)`,
+        join_code: generateJoinCode(),
+        status: 'draft',
+        created_at: now,
       }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
-      }
-
-      const { data, error } = await supabase
-        .from('exams')
-        .insert({
-          teacher_id: teacherId,
-          title: `${source.title} (Copy)`,
-          description: source.description,
-          instructions: source.instructions,
-          status: 'draft',
-          join_code: generateJoinCode(),
-          duration_minutes: source.duration_minutes,
-          starts_at: source.starts_at,
-          ends_at: source.ends_at,
-          max_attempts: source.max_attempts,
-          questions_per_attempt: source.questions_per_attempt,
-          randomize_questions: source.randomize_questions,
-          randomize_options: source.randomize_options,
-          answer_release_mode: source.answer_release_mode,
-          answer_release_at: source.answer_release_at,
-        })
-        .select('*')
-        .single()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return data as ExamRow
+      const store = readTeacherWorkspace(teacherId)
+      writeTeacherWorkspace(teacherId, {
+        ...store,
+        exams: [duplicated, ...store.exams],
+      })
+      return duplicated
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['teacher', 'exams', teacherId] })
+      void queryClient.invalidateQueries({
+        queryKey: ['teacher', 'exams', teacherId],
+      })
     },
   })
 
@@ -387,50 +204,18 @@ export function useTeacherWorkspace() {
         throw new Error('You must be signed in as a teacher to update exam status.')
       }
 
+      const store = readTeacherWorkspace(teacherId)
+      const targetExam = store.exams.find((item) => item.id === examId) ?? null
+
+      if (!targetExam) {
+        throw new Error('Exam not found.')
+      }
+
       if (status === 'published') {
-        let targetExam = examsQuery.data?.find((item) => item.id === examId) ?? null
-        if (!targetExam && !isLocalTeacherSession && supabase) {
-          const { data: fetchedExam, error: fetchExamError } = await supabase
-            .from('exams')
-            .select('*')
-            .eq('id', examId)
-            .eq('teacher_id', teacherId)
-            .maybeSingle()
-
-          if (fetchExamError) {
-            throw new Error(fetchExamError.message)
-          }
-          targetExam = (fetchedExam as ExamRow | null) ?? null
-        } else if (!targetExam && isLocalTeacherSession) {
-          targetExam =
-            readLocalWorkspace(teacherId).exams.find((e) => e.id === examId) ??
-            null
-        }
-
-        if (!targetExam) {
-          throw new Error('Exam not found.')
-        }
-
-        let teacherQuestions = questionsQuery.data ?? null
-        if (!teacherQuestions && !isLocalTeacherSession && supabase) {
-          const { data: fetchedQuestions, error: fetchQuestionsError } =
-            await supabase
-              .from('questions')
-              .select('*')
-              .eq('teacher_id', teacherId)
-
-          if (fetchQuestionsError) {
-            throw new Error(fetchQuestionsError.message)
-          }
-          teacherQuestions = (fetchedQuestions as QuestionRow[]) ?? []
-        } else if (!teacherQuestions && isLocalTeacherSession) {
-          teacherQuestions = readLocalWorkspace(teacherId).questions
-        }
-
         const config = parseExamPoolConfig(targetExam.pool_config_json)
         const report = evaluatePoolEligibility(
           targetExam,
-          teacherQuestions ?? [],
+          store.questions,
           config,
         )
 
@@ -444,49 +229,24 @@ export function useTeacherWorkspace() {
             `This exam needs ${report.requiredCount} question(s) per attempt, but only ${report.eligibleCount} are attached. Add ${report.shortfall} more question(s) or lower "Questions / Attempt" in More Options.`,
           )
         }
-
-        if (report.targetWarnings.length > 0) {
-          throw new Error(
-            `Cannot publish exam: ${report.targetWarnings.join(' ')}`,
-          )
-        }
       }
 
-      if (isLocalTeacherSession) {
-        const store = readLocalWorkspace(teacherId)
-        let updated: ExamRow | null = null
-        const nextExams = store.exams.map((exam) => {
-          if (exam.id !== examId) return exam
-          updated = { ...exam, status }
-          return updated
-        })
-        if (!updated) throw new Error('Exam not found.')
-        writeLocalWorkspace(teacherId, { ...store, exams: nextExams })
-        return updated
+      const updated: ExamRow = {
+        ...targetExam,
+        status,
       }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
-      }
-
-      const { data, error } = await supabase
-        .from('exams')
-        .update({ status })
-        .eq('id', examId)
-        .eq('teacher_id', teacherId)
-        .select('*')
-        .single()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return data as ExamRow
+      const nextExams: ExamRow[] = store.exams.map((item) =>
+        item.id === examId ? updated : item,
+      )
+      writeTeacherWorkspace(teacherId, { ...store, exams: nextExams })
+      return updated
     },
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ['teacher', 'exams', teacherId] })
+    onSuccess: (updated) => {
       void queryClient.invalidateQueries({
-        queryKey: ['teacher', 'exam', teacherId, variables.examId],
+        queryKey: ['teacher', 'exams', teacherId],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['teacher', 'exam', teacherId, updated.id],
       })
     },
   })
@@ -498,101 +258,57 @@ export function useTeacherWorkspace() {
   >({
     mutationFn: async ({ examId, poolConfig }) => {
       if (!teacherId || role !== 'teacher') {
-        throw new Error('You must be signed in as a teacher to save exam pool settings.')
+        throw new Error('You must be signed in as a teacher to update exam pool.')
       }
 
-      if (isLocalTeacherSession) {
-        const store = readLocalWorkspace(teacherId)
-        let updated: ExamRow | null = null
-        const nextExams = store.exams.map((exam) => {
-          if (exam.id !== examId) return exam
-          updated = { ...exam, pool_config_json: poolConfig }
-          return updated
-        })
-        if (!updated) throw new Error('Exam not found.')
-        writeLocalWorkspace(teacherId, { ...store, exams: nextExams })
-        return updated
+      const store = readTeacherWorkspace(teacherId)
+      const target = store.exams.find((item) => item.id === examId)
+      if (!target) {
+        throw new Error('Exam not found.')
       }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
+      const updated: ExamRow = {
+        ...target,
+        pool_config_json: poolConfig,
       }
-
-      const { data, error } = await supabase
-        .from('exams')
-        .update({ pool_config_json: poolConfig })
-        .eq('id', examId)
-        .eq('teacher_id', teacherId)
-        .select('*')
-        .single()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return data as ExamRow
+      const nextExams: ExamRow[] = store.exams.map((item) =>
+        item.id === examId ? updated : item,
+      )
+      writeTeacherWorkspace(teacherId, { ...store, exams: nextExams })
+      return updated
     },
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ['teacher', 'exams', teacherId] })
+    onSuccess: (updated) => {
       void queryClient.invalidateQueries({
-        queryKey: ['teacher', 'exam', teacherId, variables.examId],
+        queryKey: ['teacher', 'exams', teacherId],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['teacher', 'exam', teacherId, updated.id],
       })
     },
   })
 
-  const createQuestionMutation = useMutation<QuestionRow, Error, QuestionUpsertInput>({
+  const createQuestionMutation = useMutation<
+    QuestionRow,
+    Error,
+    QuestionUpsertInput
+  >({
     mutationFn: async (input) => {
       if (!teacherId || role !== 'teacher') {
-        throw new Error('You must be signed in as a teacher to create a question.')
+        throw new Error('You must be signed in as a teacher to create questions.')
       }
 
-      if (isLocalTeacherSession) {
-        const created: QuestionRow = {
-          id: createLocalUuid(),
-          teacher_id: teacherId,
-          question_type: input.question_type,
-          difficulty: input.difficulty,
-          topic: input.topic,
-          prompt: input.prompt,
-          payload_json: input.payload_json,
-          answer_key_json: input.answer_key_json,
-          points: input.points,
-          negative_marks: input.negative_marks,
-          created_at: new Date().toISOString(),
-        }
-        const store = readLocalWorkspace(teacherId)
-        writeLocalWorkspace(teacherId, {
-          ...store,
-          questions: [created, ...store.questions],
-        })
-        return created
+      const now = new Date().toISOString()
+      const created: QuestionRow = {
+        id: createLocalUuid(),
+        teacher_id: teacherId,
+        created_at: now,
+        ...input,
       }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
-      }
-
-      const { data, error } = await supabase
-        .from('questions')
-        .insert({
-          teacher_id: teacherId,
-          question_type: input.question_type,
-          difficulty: input.difficulty,
-          topic: input.topic,
-          prompt: input.prompt,
-          payload_json: input.payload_json,
-          answer_key_json: input.answer_key_json,
-          points: input.points,
-          negative_marks: input.negative_marks,
-        })
-        .select('*')
-        .single()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return data as QuestionRow
+      const store = readTeacherWorkspace(teacherId)
+      writeTeacherWorkspace(teacherId, {
+        ...store,
+        questions: [created, ...store.questions],
+      })
+      return created
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({
@@ -608,48 +324,26 @@ export function useTeacherWorkspace() {
   >({
     mutationFn: async ({ questionId, input }) => {
       if (!teacherId || role !== 'teacher') {
-        throw new Error('You must be signed in as a teacher to update a question.')
+        throw new Error('You must be signed in as a teacher to update questions.')
       }
 
-      if (isLocalTeacherSession) {
-        const store = readLocalWorkspace(teacherId)
-        let updated: QuestionRow | null = null
-        const nextQuestions = store.questions.map((q) => {
-          if (q.id !== questionId) return q
-          updated = { ...q, ...input }
-          return updated
-        })
-        if (!updated) throw new Error('Question not found.')
-        writeLocalWorkspace(teacherId, { ...store, questions: nextQuestions })
-        return updated
+      const store = readTeacherWorkspace(teacherId)
+      const target = store.questions.find((item) => item.id === questionId)
+      if (!target) {
+        throw new Error('Question not found.')
       }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
+      const updated: QuestionRow = {
+        ...target,
+        ...input,
       }
-
-      const { data, error } = await supabase
-        .from('questions')
-        .update({
-          question_type: input.question_type,
-          difficulty: input.difficulty,
-          topic: input.topic,
-          prompt: input.prompt,
-          payload_json: input.payload_json,
-          answer_key_json: input.answer_key_json,
-          points: input.points,
-          negative_marks: input.negative_marks,
-        })
-        .eq('id', questionId)
-        .eq('teacher_id', teacherId)
-        .select('*')
-        .single()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return data as QuestionRow
+      const nextQuestions: QuestionRow[] = store.questions.map((item) =>
+        item.id === questionId ? updated : item,
+      )
+      writeTeacherWorkspace(teacherId, {
+        ...store,
+        questions: nextQuestions,
+      })
+      return updated
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({
@@ -658,34 +352,18 @@ export function useTeacherWorkspace() {
     },
   })
 
-  const deleteQuestionMutation = useMutation<void, Error, string>({
+  const deleteQuestionMutation = useMutation<string, Error, string>({
     mutationFn: async (questionId) => {
       if (!teacherId || role !== 'teacher') {
-        throw new Error('You must be signed in as a teacher to delete a question.')
+        throw new Error('You must be signed in as a teacher to delete questions.')
       }
 
-      if (isLocalTeacherSession) {
-        const store = readLocalWorkspace(teacherId)
-        writeLocalWorkspace(teacherId, {
-          ...store,
-          questions: store.questions.filter((q) => q.id !== questionId),
-        })
-        return
-      }
-
-      if (!supabase) {
-        throw new Error('Supabase is not configured.')
-      }
-
-      const { error } = await supabase
-        .from('questions')
-        .delete()
-        .eq('id', questionId)
-        .eq('teacher_id', teacherId)
-
-      if (error) {
-        throw new Error(error.message)
-      }
+      const store = readTeacherWorkspace(teacherId)
+      writeTeacherWorkspace(teacherId, {
+        ...store,
+        questions: store.questions.filter((item) => item.id !== questionId),
+      })
+      return questionId
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({
@@ -694,17 +372,32 @@ export function useTeacherWorkspace() {
     },
   })
 
-  const exams = examsQuery.data ?? []
-  const questions = questionsQuery.data ?? []
+  const exams = useMemo(() => examsQuery.data ?? [], [examsQuery.data])
+  const questions = useMemo(() => questionsQuery.data ?? [], [questionsQuery.data])
 
-  const summary = useMemo(
-    () => ({
+  const summary = useMemo(() => {
+    let published = 0
+    let draft = 0
+    let completed = 0
+    let archived = 0
+
+    for (const exam of exams) {
+      if (exam.status === 'published') published += 1
+      else if (exam.status === 'draft') draft += 1
+      else if (exam.status === 'completed') completed += 1
+      else if (exam.status === 'archived') archived += 1
+    }
+
+    return {
       totalExams: exams.length,
-      publishedExams: exams.filter((exam) => exam.status === 'published').length,
+      publishedExams: published,
+      draftExams: draft,
+      completedExams: completed,
+      archivedExams: archived,
+      totalQuestions: questions.length,
       questionBankCount: questions.length,
-    }),
-    [exams, questions],
-  )
+    }
+  }, [exams, questions.length])
 
   return {
     user,
@@ -715,8 +408,8 @@ export function useTeacherWorkspace() {
     isLoading: examsQuery.isLoading || questionsQuery.isLoading,
     examsError: examsQuery.error?.message ?? null,
     questionsError: questionsQuery.error?.message ?? null,
-    updateProfileName: updateProfileNameMutation.mutateAsync,
-    isSavingProfile: updateProfileNameMutation.isPending,
+    updateProfileName: updateProfileMutation.mutateAsync,
+    isSavingProfile: updateProfileMutation.isPending,
     createExam: createExamMutation.mutateAsync,
     isCreatingExam: createExamMutation.isPending,
     updateExam: updateExamMutation.mutateAsync,
@@ -738,38 +431,19 @@ export function useTeacherWorkspace() {
 
 export function useTeacherExam(examId?: string) {
   const { user, profile, role } = useAuth()
-  const supabaseUserId = user?.id ?? null
   const teacherId =
-    supabaseUserId ?? (role === 'teacher' ? profile?.id ?? null : null)
-  const isLocalTeacherSession = Boolean(
-    !supabaseUserId && teacherId && teacherId.startsWith('local-'),
-  )
+    user?.id ?? (role === 'teacher' ? profile?.id ?? null : null)
 
   return useQuery<ExamRow | null, Error>({
     queryKey: ['teacher', 'exam', teacherId, examId],
-    enabled: Boolean(teacherId && examId && (supabase || isLocalTeacherSession)),
+    enabled: Boolean(teacherId && examId),
     queryFn: async () => {
       if (!teacherId || !examId) return null
-      if (isLocalTeacherSession) {
-        return (
-          readLocalWorkspace(teacherId).exams.find((e) => e.id === examId) ??
-          null
-        )
-      }
-      if (!supabase) return null
-
-      const { data, error } = await supabase
-        .from('exams')
-        .select('*')
-        .eq('id', examId)
-        .eq('teacher_id', teacherId)
-        .maybeSingle()
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return (data as ExamRow | null) ?? null
+      return (
+        readTeacherWorkspace(teacherId).exams.find(
+          (item) => item.id === examId,
+        ) ?? null
+      )
     },
   })
 }

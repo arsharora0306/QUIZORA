@@ -23,7 +23,7 @@ export function JoinExamPage() {
   const navigate = useNavigate()
   const isDesktopAllowed = useIsDesktopAttemptAllowed()
 
-  const { profile, isConfigured } = useAuth()
+  const { profile } = useAuth()
   const { lookupExamByJoinCode, startOrResumeAttempt, isAllocating } =
     useExamAttemptAllocation()
 
@@ -196,15 +196,6 @@ export function JoinExamPage() {
               </button>
             </div>
           </form>
-
-          {!isConfigured && (
-            <div
-              role="status"
-              className="mt-4 rounded-lg border border-slate-blue bg-midnight-navy px-4 py-3 text-xs text-steel-blue"
-            >
-              Note: Supabase cloud keys are not set in <code>.env.local</code>; local browser exams remain available.
-            </div>
-          )}
 
           {lookupError && (
             <div

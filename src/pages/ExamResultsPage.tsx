@@ -29,12 +29,15 @@ import { parseQuestionSnapshot } from '../lib/examAllocation'
 import { copyTextToClipboard } from '../lib/examLink'
 import { getLocalAttemptsForExam } from '../lib/localExamStore'
 import {
+  readTeacherWorkspace,
+  writeTeacherWorkspace,
+} from '../lib/quizoraLocalStore'
+import {
   buildResultsTsv,
   downloadResultsCsv,
   downloadResultsXlsx,
 } from '../lib/exportResults'
 import { scoreAttempt } from '../lib/scoringEngine'
-import { supabase } from '../lib/supabase'
 import type { ExamAttemptRow, Json } from '../types/database'
 
 function round2(n: number): number {
@@ -47,9 +50,6 @@ export function ExamResultsPage() {
   const queryClient = useQueryClient()
   const teacherId =
     user?.id ?? (role === 'teacher' ? profile?.id ?? null : null)
-  const isLocalTeacherSession = Boolean(
-    !user?.id && teacherId && teacherId.startsWith('local-'),
-  )
 
   const examQuery = useTeacherExam(examId)
   const { questions } = useTeacherWorkspace()
@@ -62,25 +62,10 @@ export function ExamResultsPage() {
 
   const attemptsQuery = useQuery<ExamAttemptRow[], Error>({
     queryKey: ['teacher', 'exam-attempts', examId],
-    enabled: Boolean(teacherId && examId && (supabase || isLocalTeacherSession)),
+    enabled: Boolean(teacherId && examId),
     queryFn: async () => {
       if (!examId) return []
-      if (isLocalTeacherSession) {
-        return getLocalAttemptsForExam(examId)
-      }
-      if (!supabase) return []
-
-      const { data, error } = await supabase
-        .from('exam_attempts')
-        .select('*')
-        .eq('exam_id', examId)
-        .order('created_at', { ascending: false })
-
-      if (error) {
-        throw new Error(error.message)
-      }
-
-      return (data as ExamAttemptRow[]) ?? []
+      return getLocalAttemptsForExam(examId)
     },
   })
 
@@ -91,48 +76,20 @@ export function ExamResultsPage() {
       }
 
       const nextReleaseAt = releaseNow ? new Date().toISOString() : null
-
-      if (isLocalTeacherSession) {
-        const storageKey = `quizora_local_workspace_${teacherId}`
-        const raw = window.localStorage.getItem(storageKey)
-        if (!raw) throw new Error('Local teacher workspace not found.')
-        const parsed = JSON.parse(raw) as {
-          exams?: Array<Record<string, unknown>>
-          questions?: unknown[]
-        }
-        const exams = Array.isArray(parsed.exams) ? parsed.exams : []
-        const updatedExams = exams.map((ex) =>
-          ex.id === examId
-            ? {
-                ...ex,
-                answer_release_mode: 'manual',
-                answer_release_at: nextReleaseAt,
-              }
-            : ex,
-        )
-        window.localStorage.setItem(
-          storageKey,
-          JSON.stringify({ ...parsed, exams: updatedExams }),
-        )
-        return
-      }
-
-      if (!supabase || !user?.id) {
-        throw new Error('Supabase session is required.')
-      }
-
-      const { error } = await supabase
-        .from('exams')
-        .update({
-          answer_release_mode: 'manual',
-          answer_release_at: nextReleaseAt,
-        })
-        .eq('id', examId)
-        .eq('teacher_id', user.id)
-
-      if (error) {
-        throw new Error(error.message)
-      }
+      const workspace = readTeacherWorkspace(teacherId)
+      const updatedExams = workspace.exams.map((ex) =>
+        ex.id === examId
+          ? {
+              ...ex,
+              answer_release_mode: 'manual' as const,
+              answer_release_at: nextReleaseAt,
+            }
+          : ex,
+      )
+      writeTeacherWorkspace(teacherId, {
+        ...workspace,
+        exams: updatedExams,
+      })
     },
     onSuccess: (_data, releaseNow) => {
       setReleaseError(null)

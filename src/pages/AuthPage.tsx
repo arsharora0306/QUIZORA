@@ -1,7 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { Link, Navigate, useLocation } from 'react-router-dom'
 import {
-  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   KeyRound,
@@ -16,7 +15,6 @@ import { useAuth } from '../hooks/useAuth'
 export function AuthPage() {
   const {
     isAuthenticated,
-    isConfigured,
     isLoading: authLoading,
     role,
     signIn,
@@ -43,13 +41,6 @@ export function AuthPage() {
     event.preventDefault()
     setFormError(null)
     setFormSuccess(null)
-
-    if (!isConfigured) {
-      setFormError(
-        'Supabase environment variables are not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.local.',
-      )
-      return
-    }
 
     const trimmedId = teacherId.trim()
     if (trimmedId.length < 2) {
@@ -109,23 +100,6 @@ export function AuthPage() {
               Enter your administrator-issued Teacher ID and password.
             </p>
           </div>
-
-          {!isConfigured && (
-            <div
-              role="status"
-              className="flex items-start gap-3 rounded-lg border border-coral/50 bg-coral/10 p-3.5 text-xs leading-relaxed text-warm-white"
-            >
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-coral" />
-              <div>
-                <p className="font-semibold">Supabase Not Configured</p>
-                <p className="mt-0.5 text-steel-blue">
-                  Set <code className="text-warm-white">VITE_SUPABASE_URL</code> and{' '}
-                  <code className="text-warm-white">VITE_SUPABASE_ANON_KEY</code> in{' '}
-                  <code className="text-warm-white">.env.local</code>.
-                </p>
-              </div>
-            </div>
-          )}
 
           {isAuthenticated ? (
             <div className="space-y-4 rounded-xl border border-slate-blue bg-midnight-navy p-5 text-center">
@@ -200,7 +174,7 @@ export function AuthPage() {
 
               <button
                 type="submit"
-                disabled={submitting || !isConfigured}
+                disabled={submitting}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-coral px-4 py-2.5 text-sm font-semibold text-warm-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {submitting && <Loader2 className="h-4 w-4 animate-spin" />}

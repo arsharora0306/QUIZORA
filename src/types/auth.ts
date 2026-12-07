@@ -1,6 +1,13 @@
-import type { Session, User } from '@supabase/supabase-js'
-
 export type UserRole = 'teacher' | 'student'
+
+export interface LocalUser {
+  id: string
+  email?: string
+}
+
+export interface LocalSession {
+  user: LocalUser
+}
 
 export interface TeacherProfile {
   id: string
@@ -12,8 +19,8 @@ export interface TeacherProfile {
 }
 
 export interface AuthSessionState {
-  user: User | null
-  session: Session | null
+  user: LocalUser | null
+  session: LocalSession | null
   role: UserRole | null
   teacherProfile: TeacherProfile | null
   isLoading: boolean

@@ -11,13 +11,11 @@ import { scoreAttempt, type AttemptScoreResult } from '../lib/scoringEngine'
 import {
   findLocalAttemptById,
   findLocalPublishedExamByJoinCode,
+  getActiveAttemptStorageKey,
   getLocalAttemptsForExam,
   upsertLocalAttempt,
-} from '../lib/localExamStore'
-import { supabase } from '../lib/supabase'
+} from '../lib/quizoraLocalStore'
 import type { ExamAttemptRow, ExamRow, Json } from '../types/database'
-import { useAuth } from './useAuth'
-import { getActiveAttemptStorageKey } from './useExamAttemptAllocation'
 
 export type SaveStatus =
   | 'idle'
@@ -136,8 +134,6 @@ export function isQuestionAnswered(
 }
 
 export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
-  const { user } = useAuth()
-
   const [exam, setExam] = useState<ExamRow | null>(null)
   const [attempt, setAttempt] = useState<ExamAttemptRow | null>(null)
   const [questions, setQuestions] = useState<StudentSnapshotQuestion[]>([])
@@ -168,38 +164,10 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
   attemptRef.current = attempt
   examRef.current = exam
 
-  const persistAnswersToSupabase = useCallback(
+  const persistAnswersToLocal = useCallback(
     async (stateToSave: AttemptAnswersState) => {
       const currentAttempt = attemptRef.current
       if (!currentAttempt || currentAttempt.status !== 'in_progress') {
-        return
-      }
-
-      const currentExam = examRef.current
-      if (currentExam && findLocalPublishedExamByJoinCode(currentExam.join_code)) {
-        upsertLocalAttempt({
-          ...currentAttempt,
-          answers_json: stateToSave as unknown as Json,
-        })
-        dirtyRef.current = false
-        setSaveStatus('saved')
-        return
-      }
-
-      if (!supabase) {
-        return
-      }
-
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        try {
-          localStorage.setItem(
-            getLocalStorageKey(currentAttempt.id),
-            JSON.stringify(stateToSave),
-          )
-        } catch {
-          // Ignore storage quota errors
-        }
-        setSaveStatus('offline_queued')
         return
       }
 
@@ -207,24 +175,10 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
       setSaveError(null)
 
       try {
-        let updateQuery = supabase
-          .from('exam_attempts')
-          .update({
-            answers_json: stateToSave as unknown as Json,
-          })
-          .eq('id', currentAttempt.id)
-          .eq('status', 'in_progress')
-
-        if (user && currentAttempt.student_id === user.id) {
-          updateQuery = updateQuery.eq('student_id', user.id)
-        }
-
-        const { error } = await updateQuery
-
-        if (error) {
-          throw new Error(error.message)
-        }
-
+        upsertLocalAttempt({
+          ...currentAttempt,
+          answers_json: stateToSave as unknown as Json,
+        })
         dirtyRef.current = false
         try {
           localStorage.removeItem(getLocalStorageKey(currentAttempt.id))
@@ -247,7 +201,7 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
         )
       }
     },
-    [user],
+    [],
   )
 
   const saveNow = useCallback(async () => {
@@ -258,8 +212,8 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
     if (!dirtyRef.current && saveStatus !== 'offline_queued') {
       return
     }
-    await persistAnswersToSupabase(answersRef.current)
-  }, [persistAnswersToSupabase, saveStatus])
+    await persistAnswersToLocal(answersRef.current)
+  }, [persistAnswersToLocal, saveStatus])
 
   const scheduleAutosave = useCallback(
     (nextState: AttemptAnswersState) => {
@@ -269,10 +223,10 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
       }
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = null
-        void persistAnswersToSupabase(nextState)
+        void persistAnswersToLocal(nextState)
       }, 800)
     },
-    [persistAnswersToSupabase],
+    [persistAnswersToLocal],
   )
 
   const submitAttempt = useCallback(
@@ -303,120 +257,46 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
           ? findLocalPublishedExamByJoinCode(currentExam.join_code)
           : null
 
-        let computedScoreFields: {
-          score?: number
-          max_score?: number
-          percentage?: number
-          accuracy?: number
-        } = {}
-
-        if (localMatch && snapshot && snapshot.questions.length > 0) {
-          const answerKeysByQuestionId: Record<string, Json> = {}
+        const answerKeysByQuestionId: Record<string, Json> = {}
+        if (localMatch) {
           for (const q of localMatch.questions) {
             answerKeysByQuestionId[q.id] = q.answer_key_json
           }
-          const scored = scoreAttempt({
-            snapshot,
-            answersState: answersRef.current,
-            answerKeysByQuestionId,
-          })
-          computedScoreFields = {
-            score: scored.score,
-            max_score: scored.max_score,
-            percentage: scored.percentage,
-            accuracy: scored.accuracy,
-          }
-          if (currentExam && canReleaseAnswers(currentExam, finalStatus)) {
-            setScoreResult(scored)
-            setReleasedAnswerKeys(answerKeysByQuestionId)
-          }
-
-          const updatedAttempt: ExamAttemptRow = {
-            ...currentAttempt,
-            status: finalStatus,
-            answers_json: answersRef.current as unknown as Json,
-            submitted_at: submittedAt,
-            score: scored.score,
-            max_score: scored.max_score,
-            percentage: scored.percentage,
-            accuracy: scored.accuracy,
-          }
-          upsertLocalAttempt(updatedAttempt)
-          dirtyRef.current = false
-          setAttempt(updatedAttempt)
-          setSaveStatus('saved')
-          return
         }
 
-        if (!supabase) {
-          throw new Error('Supabase is not configured.')
+        const scored =
+          snapshot && snapshot.questions.length > 0
+            ? scoreAttempt({
+                snapshot,
+                answersState: answersRef.current,
+                answerKeysByQuestionId,
+              })
+            : null
+
+        if (scored && currentExam && canReleaseAnswers(currentExam, finalStatus)) {
+          setScoreResult(scored)
+          setReleasedAnswerKeys(answerKeysByQuestionId)
         }
 
-        if (snapshot && snapshot.questions.length > 0) {
-          const questionIds = snapshot.questions.map((q) => q.questionId)
-          const { data: keyRows } = await supabase
-            .from('questions')
-            .select('id, answer_key_json')
-            .in('id', questionIds)
-
-          if (Array.isArray(keyRows) && keyRows.length > 0) {
-            const answerKeysByQuestionId: Record<string, Json> = {}
-            for (const row of keyRows as Array<{
-              id: string
-              answer_key_json: Json
-            }>) {
-              answerKeysByQuestionId[row.id] = row.answer_key_json
-            }
-
-            const scored = scoreAttempt({
-              snapshot,
-              answersState: answersRef.current,
-              answerKeysByQuestionId,
-            })
-
-            computedScoreFields = {
-              score: scored.score,
-              max_score: scored.max_score,
-              percentage: scored.percentage,
-              accuracy: scored.accuracy,
-            }
-
-            if (currentExam && canReleaseAnswers(currentExam, finalStatus)) {
-              setScoreResult(scored)
-              setReleasedAnswerKeys(answerKeysByQuestionId)
-            }
-          }
+        const updatedAttempt: ExamAttemptRow = {
+          ...currentAttempt,
+          status: finalStatus,
+          answers_json: answersRef.current as unknown as Json,
+          submitted_at: submittedAt,
+          score: scored?.score ?? currentAttempt.score,
+          max_score: scored?.max_score ?? currentAttempt.max_score,
+          percentage: scored?.percentage ?? currentAttempt.percentage,
+          accuracy: scored?.accuracy ?? currentAttempt.accuracy,
         }
 
-        let submitQuery = supabase
-          .from('exam_attempts')
-          .update({
-            status: finalStatus,
-            answers_json: answersRef.current as unknown as Json,
-            submitted_at: submittedAt,
-            ...computedScoreFields,
-          })
-          .eq('id', currentAttempt.id)
-          .eq('status', 'in_progress')
-
-        if (user && currentAttempt.student_id === user.id) {
-          submitQuery = submitQuery.eq('student_id', user.id)
-        }
-
-        const { data, error } = await submitQuery.select('*').single()
-
-        if (error) {
-          throw new Error(error.message)
-        }
-
+        upsertLocalAttempt(updatedAttempt)
         dirtyRef.current = false
         try {
           localStorage.removeItem(getLocalStorageKey(currentAttempt.id))
         } catch {
           // Ignore storage errors
         }
-
-        setAttempt(data as ExamAttemptRow)
+        setAttempt(updatedAttempt)
         setSaveStatus('saved')
       } catch (err) {
         setSaveStatus('error')
@@ -428,7 +308,7 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
         setIsSubmitting(false)
       }
     },
-    [user],
+    [],
   )
 
   // Initial load of exam + active/latest attempt (supports local & Supabase exams)
@@ -446,29 +326,13 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
 
       try {
         const normalized = normalizeJoinCode(joinCode)
-        let loadedExam: ExamRow | null = null
-        let loadedAttempt: ExamAttemptRow | null = null
         const localMatch = findLocalPublishedExamByJoinCode(normalized)
-
-        if (supabase) {
-          const { data: examData } = await supabase
-            .from('exams')
-            .select('*')
-            .eq('join_code', normalized)
-            .maybeSingle()
-
-          if (examData) {
-            loadedExam = examData as ExamRow
-          }
+        if (!localMatch) {
+          throw new Error('Exam not found for this Exam Code.')
         }
 
-        if (!loadedExam && localMatch) {
-          loadedExam = localMatch.exam
-        }
-
-        if (!loadedExam) {
-          throw new Error('Exam not found for this join code.')
-        }
+        const loadedExam = localMatch.exam
+        let loadedAttempt: ExamAttemptRow | null = null
 
         let storedAttemptId: string | null = null
         try {
@@ -481,48 +345,20 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
 
         const targetAttemptId = preferredAttemptId ?? storedAttemptId
 
-        if (localMatch && localMatch.exam.id === loadedExam.id) {
-          if (targetAttemptId) {
-            loadedAttempt = findLocalAttemptById(loadedExam.id, targetAttemptId)
-          }
-          if (!loadedAttempt) {
-            const localAttempts = getLocalAttemptsForExam(loadedExam.id)
-            loadedAttempt =
-              localAttempts.find((r) => r.status === 'in_progress') ??
-              localAttempts[0] ??
-              null
-          }
-        } else if (supabase) {
-          if (targetAttemptId) {
-            const { data: attemptById, error: attemptIdErr } = await supabase
-              .from('exam_attempts')
-              .select('*')
-              .eq('id', targetAttemptId)
-              .eq('exam_id', loadedExam.id)
-              .maybeSingle()
-
-            if (attemptIdErr) throw new Error(attemptIdErr.message)
-            loadedAttempt = (attemptById as ExamAttemptRow | null) ?? null
-          }
-
-          if (!loadedAttempt && user) {
-            const { data: attemptsList, error: listErr } = await supabase
-              .from('exam_attempts')
-              .select('*')
-              .eq('exam_id', loadedExam.id)
-              .eq('student_id', user.id)
-              .order('created_at', { ascending: false })
-
-            if (listErr) throw new Error(listErr.message)
-            const rows = (attemptsList as ExamAttemptRow[]) ?? []
-            loadedAttempt =
-              rows.find((r) => r.status === 'in_progress') ?? rows[0] ?? null
-          }
+        if (targetAttemptId) {
+          loadedAttempt = findLocalAttemptById(loadedExam.id, targetAttemptId)
+        }
+        if (!loadedAttempt) {
+          const localAttempts = getLocalAttemptsForExam(loadedExam.id)
+          loadedAttempt =
+            localAttempts.find((r) => r.status === 'in_progress') ??
+            localAttempts[0] ??
+            null
         }
 
         if (!loadedAttempt) {
           throw new Error(
-            'No exam attempt found. Return to the join page to start an attempt.',
+            'No exam attempt found. Return to Enter Exam to start an attempt.',
           )
         }
 
@@ -536,7 +372,6 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
 
         let restoredAnswers = parseAnswersJson(loadedAttempt.answers_json)
 
-        // Restore any offline-queued answers from localStorage if in_progress
         if (loadedAttempt.status === 'in_progress') {
           try {
             const rawPending = localStorage.getItem(
@@ -562,35 +397,14 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
         setQuestions(studentQuestions)
         setAnswersState(restoredAnswers)
 
-        // Only fetch answer keys after submission/expiration AND when released
         if (
           loadedAttempt.status !== 'in_progress' &&
           parsedSnapshot &&
           canReleaseAnswers(loadedExam, loadedAttempt.status)
         ) {
           const keys: Record<string, Json> = {}
-
-          if (localMatch && localMatch.exam.id === loadedExam.id) {
-            for (const q of localMatch.questions) {
-              keys[q.id] = q.answer_key_json
-            }
-          } else if (supabase) {
-            const questionIds = parsedSnapshot.questions.map((q) => q.questionId)
-            if (questionIds.length > 0) {
-              const { data: keyRows } = await supabase
-                .from('questions')
-                .select('id, answer_key_json')
-                .in('id', questionIds)
-
-              if (Array.isArray(keyRows)) {
-                for (const row of keyRows as Array<{
-                  id: string
-                  answer_key_json: Json
-                }>) {
-                  keys[row.id] = row.answer_key_json
-                }
-              }
-            }
+          for (const q of localMatch.questions) {
+            keys[q.id] = q.answer_key_json
           }
 
           if (mounted && Object.keys(keys).length > 0) {
@@ -628,7 +442,7 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
         window.clearTimeout(debounceTimerRef.current)
       }
     }
-  }, [joinCode, preferredAttemptId, user])
+  }, [joinCode, preferredAttemptId])
 
   // Server-anchored countdown timer + auto-submit on expiration
   useEffect(() => {
@@ -664,7 +478,7 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
   useEffect(() => {
     const handleFlush = () => {
       if (attemptRef.current?.status === 'in_progress' && dirtyRef.current) {
-        void persistAnswersToSupabase(answersRef.current)
+        void persistAnswersToLocal(answersRef.current)
       }
     }
 
@@ -679,7 +493,7 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
         attemptRef.current?.status === 'in_progress' &&
         (dirtyRef.current || saveStatus === 'offline_queued')
       ) {
-        void persistAnswersToSupabase(answersRef.current)
+        void persistAnswersToLocal(answersRef.current)
       }
     }
 
@@ -692,7 +506,7 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
       document.removeEventListener('visibilitychange', handleVisibility)
       window.removeEventListener('online', handleOnline)
     }
-  }, [persistAnswersToSupabase, saveStatus])
+  }, [persistAnswersToLocal, saveStatus])
 
   const setResponse = useCallback(
     (questionId: string, value: AttemptAnswerValue) => {
@@ -744,12 +558,12 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
         answersRef.current = next
         if (attemptRef.current?.status === 'in_progress') {
           dirtyRef.current = true
-          void persistAnswersToSupabase(next)
+          void persistAnswersToLocal(next)
         }
         return next
       })
     },
-    [persistAnswersToSupabase, questions.length],
+    [persistAnswersToLocal, questions.length],
   )
 
   const recordIntegrityViolation = useCallback(
@@ -775,13 +589,13 @@ export function useExamSession(joinCode?: string, preferredAttemptId?: string) {
       setAnswersState(nextState)
       answersRef.current = nextState
       dirtyRef.current = true
-      void persistAnswersToSupabase(nextState)
+      void persistAnswersToLocal(nextState)
 
       if (nextList.length >= MAX_INTEGRITY_VIOLATIONS) {
         void submitAttempt('submitted')
       }
     },
-    [persistAnswersToSupabase, submitAttempt],
+    [persistAnswersToLocal, submitAttempt],
   )
 
   const stats = useMemo(() => {
